@@ -1,0 +1,282 @@
+---
+title: "Simulation 1: Visualization and numerical verification of the decomposition in the Bayesian representer theorem"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+    embed_resources: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.5, dpi = 120)
+library(ggplot2)
+library(gridmicrotex)
+set.seed(20261002)
+```
+
+# Purpose
+
+This experiment numerically verifies and illustrates Theorem 2.2 (the Bayesian representer
+theorem) of the paper. The model is
+$$
+y_i = f(x_i) + \varepsilon_i,\qquad \varepsilon_i \overset{iid}{\sim} N(0,\sigma^2),\qquad
+f \sim GP(0, \tau^2 K)
+$$
+and the notation follows the paper: $G = (K(x_i,x_j))$, $k_t = (K(t,x_1),\ldots,K(t,x_n))^\top$,
+$\lambda = \sigma^2/\tau^2$, and
+$$
+m_\lambda = (G+\lambda I)^{-1}y,\qquad
+U_\lambda = \sigma^2\big[G(G+\lambda I)\big]^{-1},\qquad
+K_2(s,t) = K(s,t) - k_s^\top G^{-1}k_t .
+$$
+By Theorem 2.2, the posterior process satisfies
+$$
+f\mid y \overset{d}{=} k_\cdot^\top\alpha' + f_2,\qquad
+\alpha'\sim N_n(m_\lambda,U_\lambda),\quad f_2\sim GP(0,\tau^2K_2),\quad \alpha'\perp f_2 .
+$$
+This experiment checks the following.
+
+1. The posterior mean and covariance computed from the decomposition agree with the standard
+   GP posterior formulas (analytic check).
+2. The empirical mean and covariance of posterior draws generated through the decomposition
+   agree with the standard formulas (Monte Carlo check).
+3. How the relative sizes of the two terms in the posterior variance
+   $k_t^\top U_\lambda k_t + \tau^2K_2(t,t)$ differ near the data, in the gap between design
+   points, and in the extrapolation region.
+
+# Settings
+
+```{r settings}
+# Kernel: Matern 5/2
+matern52 <- function(s, t, ell) {
+  d <- abs(outer(s, t, "-")) / ell
+  (1 + sqrt(5) * d + 5 * d^2 / 3) * exp(-sqrt(5) * d)
+}
+
+ell    <- 0.15     # length scale
+tau2   <- 1        # prior variance tau^2
+sigma  <- 0.1      # noise standard deviation
+sigma2 <- sigma^2
+lambda <- sigma2 / tau2
+
+# Design points: in [0, 1], leaving the interval (0.45, 0.70) empty.
+n     <- 16
+x_all <- seq(0, 1, length.out = 40)
+x     <- sort(sample(x_all[x_all <= 0.45 | x_all >= 0.70], n))
+
+# Prediction grid: [-0.3, 1.3] to cover the extrapolation region, spacing 0.005 (321 points)
+# round() makes the grid points on the region boundaries (0, 0.45, 0.70, 1) free of floating-point error.
+tgrid <- round(seq(-0.3, 1.3, length.out = 321), 10)
+
+# True function and observations
+f_true <- function(t) sin(2 * pi * t) + 0.5 * cos(5 * pi * t)
+y      <- f_true(x) + rnorm(n, sd = sigma)
+
+regions <- data.frame(
+  xmin  = c(-0.3, 0.45, 1.0),
+  xmax  = c(0.0, 0.70, 1.3),
+  label = c("extrapolation", "gap", "extrapolation")
+)
+```
+
+# Components of the decomposition
+
+With the eigendecomposition $G = Q\,\mathrm{diag}(\mu_1,\ldots,\mu_n)\,Q^\top$, we have
+$U_\lambda = \sigma^2 Q\,\mathrm{diag}\{1/(\mu_i(\mu_i+\lambda))\}\,Q^\top$.
+Since $G$ can be ill-conditioned, we use this decomposition instead of computing the inverse directly.
+
+```{r components}
+G  <- matern52(x, x, ell)
+Kt <- matern52(tgrid, x, ell)          # each row is k_t^T
+Ktt <- matern52(tgrid, tgrid, ell)
+
+eG <- eigen(G, symmetric = TRUE)
+Q  <- eG$vectors
+mu <- eG$values
+stopifnot(all(mu > 0))
+
+m_lambda <- Q %*% ((t(Q) %*% y) / (mu + lambda))           # (G + lambda I)^{-1} y
+U_sqrt   <- Q %*% diag(sqrt(sigma2 / (mu * (mu + lambda)))) # U = U_sqrt U_sqrt^T
+
+KtGinv <- Kt %*% Q %*% diag(1 / mu) %*% t(Q)                # k_t^T G^{-1}
+K2     <- Ktt - KtGinv %*% t(Kt)                            # K_2(s, t)
+
+# Posterior mean and covariance from the decomposition
+mean_decomp <- drop(Kt %*% m_lambda)
+cov_f1      <- (Kt %*% U_sqrt) %*% t(Kt %*% U_sqrt)         # k_s^T U k_t
+cov_decomp  <- cov_f1 + tau2 * K2
+```
+
+# Check 1: Analytic comparison
+
+The standard GP posterior formulas are
+$$
+\mathrm{E}(f(t)\mid y) = k_t^\top (G+\lambda I)^{-1}y,\qquad
+\mathrm{Cov}(f(s),f(t)\mid y) = \tau^2\big[K(s,t) - k_s^\top (G+\lambda I)^{-1}k_t\big] .
+$$
+We compare them with the values computed from the decomposition.
+
+```{r check-analytic}
+A <- G + lambda * diag(n)
+mean_exact <- drop(Kt %*% solve(A, y))
+cov_exact  <- tau2 * (Ktt - Kt %*% solve(A, t(Kt)))
+
+c(max_abs_mean_diff = max(abs(mean_decomp - mean_exact)),
+  max_abs_cov_diff  = max(abs(cov_decomp - cov_exact)))
+```
+
+If both differences are at the level of numerical error, the mean and covariance in
+Theorem 2.2 are confirmed to coincide with the standard formulas.
+
+# Posterior sampling
+
+Posterior draws are generated from the decomposition as follows.
+
+* $\alpha' = m_\lambda + U_\lambda^{1/2} z$, $z\sim N_n(0,I)$.
+* $f_2$ is constructed directly from the prior. We draw a prior sample $f$ jointly on the grid
+  and at the design points and set $f_2(t) = f(t) - k_t^\top G^{-1} f(X)$ (Lemma 2.1). This is
+  the same way prior sample paths are used in Matheron's update rule.
+
+```{r sampling}
+n_draw <- 5000
+
+# Draws of alpha'
+Z      <- matrix(rnorm(n * n_draw), n, n_draw)
+alpha  <- drop(m_lambda) + U_sqrt %*% Z            # n x n_draw
+f1_draw <- Kt %*% alpha                            # grid x n_draw
+
+# Draws of f_2: draw prior samples on (grid, design points), then take the residual.
+pts   <- c(tgrid, x)
+Kall  <- tau2 * matern52(pts, pts, ell)
+L     <- t(chol(Kall + 1e-10 * diag(length(pts))))
+f_pri <- L %*% matrix(rnorm(length(pts) * n_draw), length(pts), n_draw)
+idx_g <- seq_along(tgrid)
+idx_x <- length(tgrid) + seq_len(n)
+f2_draw <- f_pri[idx_g, ] - KtGinv %*% f_pri[idx_x, ]
+
+post_draw <- f1_draw + f2_draw
+```
+
+# Check 2: Monte Carlo comparison
+
+```{r check-mc}
+emp_mean <- rowMeans(post_draw)
+emp_cov  <- cov(t(post_draw))
+
+rel_fro <- function(A, B) norm(A - B, "F") / norm(B, "F")
+c(max_abs_mean_diff     = max(abs(emp_mean - mean_exact)),
+  rel_frobenius_cov_err = rel_fro(emp_cov, cov_exact),
+  # Independence check: size of the empirical cross-covariance between the f1 and f2 draws
+  max_abs_cross_cov     = max(abs(cov(t(f1_draw), t(f2_draw)))))
+```
+
+The relative error of the empirical covariance decreases at the rate
+$O(n_{\mathrm{draw}}^{-1/2})$ as the number of draws grows.
+A cross-covariance near zero is consistent with the independence of $\alpha'$ and $f_2$.
+
+# Figure 1: Decomposition of posterior sample paths
+
+```{r fig-paths, fig.height = 4}
+n_show <- 10
+mk <- function(M, comp) {
+  data.frame(
+    t     = rep(tgrid, n_show),
+    value = c(M[, (ncol(M) - n_show + 1):ncol(M)]),
+    draw  = rep(seq_len(n_show), each = length(tgrid)),
+    comp  = comp)
+}
+
+lab_f1   <- r"($k_{t}^{\top}\alpha$)"
+lab_f2   <- r"($f_2 \sim GP(0, \tau^2 K_2)$)"
+lab_post <- r"($f \mid y$)"
+
+df_paths <- rbind(
+  mk(f1_draw,   lab_f1),
+  mk(f2_draw,   lab_f2),
+  mk(post_draw, lab_post))
+df_paths$comp <- factor(df_paths$comp, levels = c(lab_f1, lab_f2, lab_post))
+df_obs <- data.frame(t = x, value = y,
+                     comp = factor(lab_post, levels = levels(df_paths$comp)))
+
+p_paths <- ggplot(df_paths, aes(t, value, group = draw)) +
+  geom_rect(data = regions, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+            fill = "grey90") +
+  geom_line(alpha = 0.6, linewidth = 0.4, colour = "steelblue4") +
+  geom_point(data = df_obs, aes(t, value), inherit.aes = FALSE, size = 1.3) +
+  geom_rug(data = data.frame(t = x), aes(x = t), inherit.aes = FALSE, sides = "b") +
+  facet_wrap(~ comp, nrow = 1) +
+  labs(x = "t", y = NULL) +
+  theme_bw() +
+  theme(strip.text = element_latex())
+
+p_paths
+ggsave("sim1-paths_revision2.pdf", p_paths, width = 9, height = 4)
+```
+
+The representer component varies only near the data, whereas the residual component is zero
+at the design points and grows to the prior level away from the data. The sum of the two
+components is the posterior draw.
+
+# Figure 2: Decomposition of the posterior variance
+
+```{r fig-variance}
+var_f1 <- diag(cov_f1)
+var_f2 <- tau2 * diag(K2)
+
+lab_kUk   <- r"($k_{t}^{\top} U_{\lambda} k_{t}$)"
+lab_tauK2 <- r"($\tau^2 K_2(t,t)$)"
+lab_total <- r"($k_{t}^{\top} U_{\lambda} k_{t} + \tau^2 K_2(t,t)$)"
+var_labs  <- c(lab_kUk, lab_tauK2, lab_total)
+
+df_var <- data.frame(
+  t     = rep(tgrid, 3),
+  value = c(var_f1, var_f2, var_f1 + var_f2),
+  term  = factor(rep(var_labs, each = length(tgrid)), levels = var_labs))
+
+p_var <- ggplot(df_var, aes(t, value, colour = term, linetype = term)) +
+  geom_rect(data = regions, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+            fill = "grey90") +
+  geom_line(linewidth = 0.8) +
+  geom_point(data = data.frame(t = tgrid, value = diag(cov_exact)),
+             aes(t, value), inherit.aes = FALSE,
+             size = 0.4, colour = "forestgreen", alpha = 0.5) +
+  geom_rug(data = data.frame(t = x), aes(x = t), inherit.aes = FALSE, sides = "b") +
+  scale_colour_manual(values = c("steelblue4", "darkorange3", "black")) +
+  scale_linetype_manual(values = c("solid", "dotted", "dashed")) +
+  labs(x = r"($t$)", y = "posterior variance", colour = NULL, linetype = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom",
+        legend.text  = element_latex(),
+        axis.title.x = element_latex())
+
+p_var
+ggsave("sim1-variance_revision2.pdf", p_var, width = 9, height = 4)
+```
+
+# Share of variance by region
+
+```{r table-share}
+region_of <- function(t) ifelse(t < 0 | t > 1, "extrapolation",
+                         ifelse(t > 0.45 & t < 0.70, "gap", "data"))
+reg <- region_of(tgrid)
+share <- var_f2 / (var_f1 + var_f2)
+tab <- aggregate(cbind(var_f1, var_f2, share) ~ reg,
+                 data = data.frame(var_f1, var_f2, share, reg), FUN = mean)
+knitr::kable(tab, digits = 4,
+             col.names = c("region", "mean k'Uk", "mean tau^2 K2", "residual share"))
+```
+
+In the data region most of the posterior variance comes from the representer component,
+whereas in the gap and the extrapolation region the residual component dominates. This is why
+finite-rank models, which discard the residual component, underestimate the predictive
+variance in these regions (Section 4.3 of the paper).
+
+# Session information
+
+```{r session}
+sessionInfo()
+```

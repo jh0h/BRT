@@ -1,0 +1,249 @@
+---
+title: "Simulation 2: Predictive uncertainty of finite-rank models"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.5, dpi = 120)
+library(ggplot2)
+set.seed(20261002)
+```
+
+# Purpose
+
+Section 4.3 of the paper shows that finite-rank models, which use only the representer form
+$f(t) = \sum_{i=1}^n \alpha_i K(x_i,t)$ as the prior, underestimate the predictive variance
+away from the data, and explains the cause through the Bayesian representer theorem. By
+Theorem 2.2, the posterior variance of the full Gaussian process model is
+$$
+\mathrm{Var}\big(f(t)\mid y\big) = k_t^\top U_\lambda k_t + \tau^2 K_2(t,t) ,
+$$
+and finite-rank models lack the second term $\tau^2K_2(t,t)$. This experiment compares the
+following three models.
+
+* **GP**: the full Gaussian process model, with prior $f\sim GP(0,\tau^2K)$.
+* **SoR**: subset of regressors, with prior $\alpha\sim N_n(0,\tau^2G^{-1})$.
+  By Theorem 2.2, its posterior mean equals that of the GP and its posterior variance is
+  $k_t^\top U_\lambda k_t$.
+* **RVM**: the relevance vector machine, with prior $\alpha_i\sim N(0,a_i^{-1})$, where the
+  precisions $a_i$ are estimated by type-II maximum likelihood (Tipping, 2001).
+
+The prediction points are divided into the data region (interpolation), the gap between
+design points, and the extrapolation region. In each region we compare the empirical coverage
+of the 95% credible interval for the latent function $f(t)$, the mean interval width, the
+RMSE of the posterior mean, and the CRPS. The true function is drawn from the prior
+$GP(0,\tau^2K)$, so the GP model is correctly specified and the coverage of its credible
+interval should be close to the nominal level of 95%.
+
+# Settings
+
+```{r settings}
+matern52 <- function(s, t, ell) {
+  d <- abs(outer(s, t, "-")) / ell
+  (1 + sqrt(5) * d + 5 * d^2 / 3) * exp(-sqrt(5) * d)
+}
+
+ell    <- 0.15
+tau2   <- 1
+sigma  <- 0.1
+sigma2 <- sigma^2
+lambda <- sigma2 / tau2
+
+n_rep  <- 300                                   # number of replications
+n      <- 16
+gap    <- c(0.45, 0.70)
+x_pool <- seq(0, 1, length.out = 40)
+x_pool <- x_pool[x_pool <= gap[1] | x_pool >= gap[2]]
+
+# Spacing 0.01 (161 points). round() makes the grid points on the region boundaries free of floating-point error.
+tgrid  <- round(seq(-0.3, 1.3, length.out = 161), 10)
+region_of <- function(t) ifelse(t < 0 | t > 1, "extrapolation",
+                         ifelse(t > gap[1] & t < gap[2], "gap", "data"))
+region <- factor(region_of(tgrid), levels = c("data", "gap", "extrapolation"))
+
+z95 <- qnorm(0.975)
+```
+
+# Predictive distributions of the models
+
+For all three models the posterior predictive distribution of the latent function $f(t)$ is
+normal, so we compute its mean and variance at each prediction point.
+
+```{r models}
+# Shared components
+gp_parts <- function(x, y, tgrid) {
+  G   <- matern52(x, x, ell)
+  Kt  <- matern52(tgrid, x, ell)
+  eG  <- eigen(G, symmetric = TRUE)
+  Q   <- eG$vectors; mu <- eG$values
+  m_lambda <- Q %*% ((t(Q) %*% y) / (mu + lambda))
+  U_sqrt   <- Q %*% diag(sqrt(sigma2 / (mu * (mu + lambda))), length(mu))
+  KtQ      <- Kt %*% Q
+  list(G = G, Kt = Kt,
+       mean = drop(Kt %*% m_lambda),
+       var_f1 = rowSums((Kt %*% U_sqrt)^2),                  # k' U k
+       var_f2 = tau2 * (1 - rowSums(KtQ^2 %*% diag(1 / mu, length(mu)))))  # tau^2 K_2(t,t)
+}
+
+pred_gp <- function(p) list(mean = p$mean, var = p$var_f1 + pmax(p$var_f2, 0))
+pred_sor <- function(p) list(mean = p$mean, var = p$var_f1)
+
+# RVM: fixed-point updates of Tipping (2001). The noise variance sigma2 is treated as known.
+pred_rvm <- function(p, y, max_iter = 1000, tol = 1e-6, a_max = 1e10) {
+  Phi <- p$G                      # basis: K(x_i, x_j)
+  nb  <- ncol(Phi)
+  a   <- rep(1, nb)
+  active <- rep(TRUE, nb)
+  for (it in seq_len(max_iter)) {
+    Pa  <- Phi[, active, drop = FALSE]
+    H   <- diag(a[active], sum(active)) + crossprod(Pa) / sigma2
+    R   <- chol(H)
+    Sig <- chol2inv(R)
+    m   <- drop(Sig %*% crossprod(Pa, y)) / sigma2
+    gam <- 1 - a[active] * diag(Sig)
+    a_new <- gam / m^2
+    conv <- max(abs(log(a_new) - log(a[active]))) < tol
+    a[active] <- a_new
+    active[a > a_max] <- FALSE
+    if (conv || !any(active)) break
+  }
+  Pa  <- Phi[, active, drop = FALSE]
+  H   <- diag(a[active], sum(active)) + crossprod(Pa) / sigma2
+  Sig <- chol2inv(chol(H))
+  m   <- drop(Sig %*% crossprod(Pa, y)) / sigma2
+  Kt_a <- p$Kt[, active, drop = FALSE]
+  list(mean = drop(Kt_a %*% m), var = rowSums((Kt_a %*% Sig) * Kt_a),
+       n_relevant = sum(active))
+}
+```
+
+# Evaluation metrics
+
+```{r metrics}
+crps_gauss <- function(f, m, v) {
+  s <- sqrt(pmax(v, 1e-300)); z <- (f - m) / s
+  s * (z * (2 * pnorm(z) - 1) + 2 * dnorm(z) - 1 / sqrt(pi))
+}
+score <- function(f, pr) {
+  s <- sqrt(pmax(pr$var, 0))
+  data.frame(cover = as.numeric(abs(f - pr$mean) <= z95 * s),
+             width = 2 * z95 * s,
+             sqerr = (f - pr$mean)^2,
+             crps  = crps_gauss(f, pr$mean, pr$var))
+}
+```
+
+# Replicated experiment
+
+In each replication we draw 16 design points, draw the true function jointly at the design
+points and on the prediction grid from the prior $GP(0,\tau^2K)$, and then generate the
+observations $y_i = f(x_i)+\varepsilon_i$.
+
+```{r simulate}
+res <- vector("list", n_rep)
+n_rel <- integer(n_rep)
+for (r in seq_len(n_rep)) {
+  x   <- sort(sample(x_pool, n))
+  pts <- c(x, tgrid)
+  L   <- t(chol(tau2 * matern52(pts, pts, ell) + 1e-10 * diag(length(pts))))
+  f   <- drop(L %*% rnorm(length(pts)))
+  f_x <- f[seq_len(n)]; f_t <- f[-seq_len(n)]
+  y   <- f_x + rnorm(n, sd = sigma)
+
+  p   <- gp_parts(x, y, tgrid)
+  rv  <- pred_rvm(p, y)
+  n_rel[r] <- rv$n_relevant
+  res[[r]] <- rbind(
+    cbind(model = "GP",  t = tgrid, region = region, score(f_t, pred_gp(p))),
+    cbind(model = "SoR", t = tgrid, region = region, score(f_t, pred_sor(p))),
+    cbind(model = "RVM", t = tgrid, region = region, score(f_t, rv)))
+}
+res <- do.call(rbind, res)
+res$model  <- factor(res$model, levels = c("GP", "SoR", "RVM"))
+res$region <- factor(res$region, labels = levels(region))
+summary(n_rel)   # number of relevance vectors retained by the RVM
+```
+
+# Results
+
+## Summary by region
+
+```{r table}
+agg <- aggregate(cbind(cover, width, sqerr, crps) ~ model + region,
+                 data = res, FUN = mean)
+agg$rmse  <- sqrt(agg$sqerr)
+agg$sqerr <- NULL
+agg <- agg[order(agg$region, agg$model), c("region", "model", "cover", "width", "rmse", "crps")]
+knitr::kable(agg, digits = 3, row.names = FALSE,
+             col.names = c("region", "model", "coverage (95%)", "mean width",
+                           "RMSE", "CRPS"))
+```
+
+The GP and SoR have the same posterior mean, so their RMSEs coincide. The two models differ
+only in interval width and coverage, and the difference comes exactly from $\tau^2K_2(t,t)$.
+
+## Figure 1: Coverage by prediction point
+
+```{r fig-coverage}
+cov_t <- aggregate(cover ~ model + t, data = res, FUN = mean)
+shade <- data.frame(xmin = c(-0.3, gap[1], 1.0), xmax = c(0.0, gap[2], 1.3))
+
+pic1 <- ggplot(cov_t, aes(t, cover, colour = model, linetype = model)) +
+  geom_rect(data = shade, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf), fill = "grey90") +
+  geom_hline(yintercept = 0.95, linetype = "dotted") +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = c(GP = "black", SoR = "darkorange3", RVM = "steelblue4")) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = "t", y = "empirical coverage of 95% interval", colour = NULL, linetype = NULL) +
+  theme_bw() + theme(legend.position = "bottom")
+
+pic1
+ggsave("sim2-coverage_revision1.pdf", pic1, width = 9, height = 4)
+```
+
+## Figure 2: Predictive variance
+
+```{r fig-sd}
+res$var <- (res$width / (2 * z95))^2
+var_t <- aggregate(var ~ model + t, data = res, FUN = mean)
+
+pic2 <- ggplot(var_t, aes(t, var, colour = model, linetype = model)) +
+  geom_rect(data = shade, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf), fill = "grey90") +
+  geom_hline(yintercept = tau2, linetype = "dotted") +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = c(GP = "black", SoR = "darkorange3", RVM = "steelblue4")) +
+  labs(x = "t", y = "mean posterior variance", colour = NULL, linetype = NULL) +
+  theme_bw() + theme(legend.position = "bottom")
+
+pic2
+ggsave("sim2-sd_revision1.pdf", pic2, width = 9, height = 4)
+```
+
+# Interpretation
+
+* In the **data region**, the interval widths and coverages of the GP and SoR are similar.
+  This is because $\tau^2K_2(t,t)$ is small there, so most of the posterior variance comes
+  from the representer component $k_t^\top U_\lambda k_t$. The RVM has low coverage even in
+  the data region: type-II maximum likelihood prunes most of the basis functions, leaving
+  only a few relevance vectors, and the posterior variance becomes smaller as a result.
+* In the **gap and the extrapolation region**, the predictive variances of the SoR and RVM do
+  not grow to the prior level but instead shrink, and the coverage falls far below the
+  nominal level. Since $\|k_t\|\to0$ in the extrapolation region, the posterior variance
+  $k_t^\top\Sigma k_t$ of a finite-rank model goes to 0 (Section 4.3 of the paper).
+* The GP model retains the prior uncertainty through the residual component
+  $\tau^2K_2(t,t)$, so its coverage is close to the nominal level in every region. By
+  Theorem 2.2, adding an independent prior residual $f_2$ to the SoR posterior gives the GP
+  posterior.
+
+# Session information
+
+```{r session}
+sessionInfo()
+```

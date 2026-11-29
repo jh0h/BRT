@@ -1,0 +1,14 @@
+# R / RStudio
+.Rhistory
+.RData
+.Rproj.user/
+
+# Rendered output (regenerate by knitting the Rmd files)
+exp*/*.html
+exp*/*.pdf
+exp*/*_files/
+exp*/*_cache/
+
+# OS
+.DS_Store
+Thumbs.db
